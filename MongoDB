@@ -1,0 +1,353 @@
+Case Study: MongoDB Persistent Storage Failure on Amazon EKS
+Case date: 18 December 2026 (event timestamps UTC)  
+Project: RoboShop Kubernetes practice  
+Environment: Amazon EKS `roboshop-dev`, `us-east-1`, namespace `roboshop`  
+Status: Fault isolated and causal chain evidenced; successful final storage recovery not yet verified in the captured session.  
+Purpose: Hands-on revision notes, troubleshooting playbook, and interview story.
+> **Privacy note:** This report records lab identifiers to correlate the evidence. Remove or generalize account IDs, ARNs, instance IDs, IP addresses, and access-key identifiers before sharing it publicly or in interviews.
+1. Executive summary
+I was practicing static Amazon EBS provisioning for a MongoDB Pod using a 4 GiB persistent disk. The initial setup failed due to a mismatch between the EBS volume Availability Zone and the EKS worker nodes. During retries, an old PersistentVolume (PV) and PersistentVolumeClaim (PVC) remained in `Terminating`, and a new PV was initially created with the literal placeholder `REPLACE_WITH_NEW_VOLUME_ID` rather than a real EBS volume ID. These configuration issues were addressed.
+The replacement MongoDB Pod eventually showed `1/1 Running`, its PVC was mounted at `/data`, and Kubernetes reported a successful volume attachment. But AWS displayed the intended EBS volume as `available` (unattached). The worker-node block-device listing showed no 4 GiB device, even while the Pod's mount table still referenced `/dev/nvme1n1`. Directory access returned `Input/output error`, and the mount options contained `shutdown`.
+I correlated five evidence sources: Kubernetes Pod events and VolumeAttachment objects, AWS EC2 volume state, worker-node block devices, Linux kernel journal, and AWS CloudTrail / EBS CSI driver logs. This established that the 4 GiB volume was attached at 14:38:40 UTC, mounted at 14:38:47, then an older VolumeAttachment triggered a detach operation around 14:39:40, with the AWS DetachVolume event and filesystem shutdown both at 14:39:41. The newer VolumeAttachment still reported `attached=true` afterward.
+Strongly supported technical explanation: A stale VolumeAttachment associated with a previous version of the PV name was processed for deletion after a new attachment was created. Its detach request targeted the currently attached EBS volume, interrupting the ext4 filesystem. The logs prove this timing and identify the old attachment object. Exactly how the stale attachment came to resolve the newer volume, and whether forcibly bypassing the previous PV finalizer enabled the race, was not independently proven.
+2. Environment and architecture
+Component	Value
+EKS cluster	`roboshop-dev`
+Region	`us-east-1`
+Namespace	`roboshop`
+Workstation	Separate Amazon Linux EC2 workstation using AWS CLI and kubectl
+Worker Node A	`ip-192-168-2-85.ec2.internal`, `us-east-1d`, `i-0dc8c9927b673b5b8`
+Worker Node B (MongoDB)	`ip-192-168-44-126.ec2.internal`, `us-east-1c`, `i-07fb62068eef87247`
+MongoDB image	`krishna226/mongodb:1.0.0`
+PV / PVC / Pod	`mongodb-pv` / `mongodb` / `mongodb`
+Target EBS volume	`vol-07b177b1da5254cdc`, 4 GiB, `us-east-1c`
+Original wrong-zone EBS volume	`vol-071bb09a59c8387c8`, `us-east-1b`
+CSI provisioner	`ebs.csi.aws.com`
+Pod mount	`/data` (database image also showed `/data/db`)
+Reclaim policy	`Retain`
+Access mode	`ReadWriteOnce`
+Storage path: MongoDB container -> Pod `volumeMounts` -> PVC `roboshop/mongodb` -> PV `mongodb-pv` -> CSI `volumeHandle` -> Amazon EBS volume -> EC2 worker-node NVMe device.
+Key distinction: An EKS node's 80 GiB root disk showing `in-use` is not evidence that a separate 4 GiB MongoDB disk is attached.
+3. Symptoms and first mistakes
+3.1 Availability Zone mismatch
+Originally, the volume existed in `us-east-1b`, while the workers were in `us-east-1c` and `us-east-1d`. EBS volumes used this way must attach to instances in the same Availability Zone. A new 4 GiB volume was therefore created in `us-east-1c`.
+Commands:
+```bash
+kubectl get nodes -L topology.kubernetes.io/zone
+aws ec2 describe-volumes --volume-ids vol-071bb09a59c8387c8 \
+  --query 'Volumes[*].[VolumeId,AvailabilityZone,State]' --output table
+```
+3.2 Terminating PV/PVC and stale Pod references
+An old PV `mongodb` and PVC `mongodb` were stuck in `Terminating`, while new `mongodb-pv` was `Available`. An existing MongoDB Pod still referenced the old claim, producing:
+```text
+AttachVolume.Attach failed for volume "mongodb":
+PersistentVolume "mongodb" is marked for deletion
+```
+Removing the old Pod allowed the old PVC to disappear. Before re-creating claims, I verified:
+```bash
+kubectl get pods -n roboshop
+kubectl get pv
+kubectl get pvc -n roboshop
+```
+Lesson: A successful `kubectl apply` for a PV does not mean the PVC has bound to it. Explicitly check `STATUS`, `CLAIM`, and the PVC's `VOLUME` column.
+3.3 PVC pointed to the old PV name
+A `kubectl get pvc` result showed `mongodb Pending mongodb` although the desired PV was named `mongodb-pv`. The correct PVC must explicitly contain:
+```yaml
+spec:
+  volumeName: mongodb-pv
+  storageClassName: ""
+```
+For a statically provisioned PV with no StorageClass, matching the intended PV name and StorageClass is important.
+3.4 Literal placeholder used for CSI volumeHandle
+The PV was created with:
+```yaml
+csi:
+  driver: ebs.csi.aws.com
+  volumeHandle: REPLACE_WITH_NEW_VOLUME_ID
+  fsType: ext4
+```
+The Pod remained in `ContainerCreating`, and Events reported:
+```text
+Could not attach volume "REPLACE_WITH_NEW_VOLUME_ID" ...
+InvalidParameterValue ... Expected: 'vol-...'
+```
+This confirmed that `volumeHandle` must be the actual AWS EBS volume ID, not a PV name or instructional placeholder. The PV had to be replaced to correct the volume source.
+3.5 PV deletion / CSI finalizer
+During cleanup, the PV stayed in `Terminating` with:
+```text
+external-attacher/ebs-csi-aws-com
+```
+A forceful finalizer-removal step was discussed during the exercise. This is not a routine cleanup practice: a CSI finalizer coordinates detach and deletion lifecycle and should not be removed without understanding outstanding VolumeAttachments. Bypassing it may contribute to stale resources; this case cannot definitively prove that it caused the later conflict.
+4. The misleading 'success'
+After correcting the PV to use `vol-07b177b1da5254cdc` and binding the PVC, the Pod showed:
+```text
+mongodb  1/1  Running  0  ...  ip-192-168-44-126.ec2.internal
+```
+Events included:
+```text
+Normal SuccessfulAttachVolume  AttachVolume.Attach succeeded for volume "mongodb-pv"
+```
+And in the container:
+```bash
+kubectl exec -n roboshop mongodb -- df -h /data
+```
+```text
+/dev/nvme1n1  3.9G  32K  3.9G  1%  /data
+```
+But the AWS CLI revealed:
+```bash
+aws ec2 describe-volumes --volume-ids vol-07b177b1da5254cdc \
+  --region us-east-1 \
+  --query 'Volumes[*].[VolumeId,AvailabilityZone,Size,State,Attachments[*].InstanceId]' \
+  --output json
+```
+```json
+[["vol-07b177b1da5254cdc", "us-east-1c", 4, "available", []]]
+```
+The two worker nodes each had only an 80 GiB root volume attached in `aws ec2 describe-volumes --filters Name=attachment.instance-id,...`.
+Lesson: `Pod Running`, `SuccessfulAttachVolume`, and even a visible mount entry should never override a current AWS detach state plus actual I/O errors.
+5. Diagnosing the failing filesystem
+The cluster showed an old VolumeAttachment (`csi-999250...`, `attached=false`) and a newer one (`csi-ff475...`, `attached=true`); later only the newer record remained.
+Commands:
+```bash
+kubectl get volumeattachments -o wide
+kubectl exec -n roboshop mongodb -- ls -la /data
+kubectl exec -n roboshop mongodb -- sh -c 'cat /proc/mounts | grep " /data "'
+```
+Important output:
+```text
+ls: /data/lost+found: Input/output error
+/dev/nvme1n1 /data ext4 rw,seclabel,relatime,shutdown 0 0
+```
+This indicated the filesystem was unhealthy even while the container was still process-ready.
+Inspecting the actual EKS worker node
+A failed attempt used `kubectl exec -c <node-name>`, but `kubectl exec` requires a Pod name, and `-c` names a container. For a node:
+```bash
+kubectl debug node/ip-192-168-44-126.ec2.internal -it --image=ubuntu
+```
+Inside the debug container:
+```bash
+chroot /host lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS,SERIAL
+```
+Output showed only `nvme0n1` (80 GiB root disk, serial `vol05f2f748de78b8fc9`), not the MongoDB `nvme1n1` device.
+A direct kernel-buffer read failed with `Operation not permitted` in the unprivileged debug Pod. Reading the host journal worked:
+```bash
+chroot /host journalctl -k --since '2026-12-18 14:38:30' \
+  --until '2026-12-18 14:40:00' --no-pager
+```
+Selected kernel events:
+```text
+14:38:40 nvme nvme1: pci function 0000:00:1f.0
+14:38:47 EXT4-fs (nvme1n1): mounted filesystem ... r/w
+14:39:41 EXT4-fs (nvme1n1): shut down requested (2)
+14:39:41 Aborting journal on device nvme1n1-8.
+14:39:41 Buffer I/O error on dev nvme1n1 ...
+14:39:41 JBD2: I/O error when updating journal superblock ...
+```
+Interpretation: the device was attached/mounted successfully, then the ext4 filesystem shut down and failed journal I/O. The kernel messages alone don't attribute the trigger.
+6. CloudTrail: proof of AWS-level detachment
+On the EC2 workstation:
+```bash
+aws cloudtrail lookup-events --region us-east-1 \
+  --lookup-attributes AttributeKey=EventName,AttributeValue=DetachVolume \
+  --start-time '2026-12-18T14:35:00Z' \
+  --end-time '2026-12-18T14:45:00Z' \
+  --query 'Events[*].[EventTime,EventName,Username,Resources]' --output json
+```
+The history showed:
+```text
+14:38:40 AttachVolume vol-07b177b1da5254cdc -> i-07fb62068eef87247
+14:39:41 DetachVolume vol-07b177b1da5254cdc <- i-07fb62068eef87247
+```
+Inspecting the full `CloudTrailEvent` showed:
+```text
+userIdentity.type: AssumedRole
+session: EKS worker node instance ID
+userAgent: ... exec-env/aws-ebs-csi-driver-v1.70.0-kustomize ...
+requestParameters.volumeId: vol-07b177b1da5254cdc
+requestParameters.instanceId: i-07fb62068eef87247
+requestParameters.force: false
+```
+Proven: an EBS CSI driver client used credentials from the EKS node IAM role to call the non-forced EC2 `DetachVolume` operation. IAM role identity does not mean a human knowingly detached the volume.
+7. CSI controller and external-attacher logs: decisive correlation
+EBS CSI controller logs:
+```bash
+kubectl logs -n kube-system ebs-csi-controller-68546d6ccf-nd6hz \
+  -c ebs-plugin --since-time='2026-12-18T14:35:00Z' --timestamps \
+  | grep -iE 'detach|attach|vol-07b177b1da5254cdc|error'
+```
+Selected output:
+```text
+14:38:38 ControllerPublishVolume: attaching volumeID="vol-07b177b1da5254cdc"
+14:38:41 ControllerPublishVolume: attached volumeID="vol-07b177b1da5254cdc"
+14:39:40 ControllerUnpublishVolume: detaching volumeID="vol-07b177b1da5254cdc"
+14:39:43 ControllerUnpublishVolume: detached volumeID="vol-07b177b1da5254cdc"
+```
+External-attacher logs:
+```bash
+kubectl logs -n kube-system ebs-csi-controller-68546d6ccf-nd6hz \
+  -c csi-attacher --since-time='2026-12-18T14:38:00Z' --timestamps \
+  | grep -iE 'detach|attach|mongodb-pv|csi-ff475|csi-999250|error'
+```
+Selected output:
+```text
+14:38:38 Attaching VolumeAttachment="csi-ff47570778becee8..."
+14:38:41 Attached VolumeAttachment="csi-ff47570778becee8..."
+14:39:40 Detaching VolumeAttachment="csi-99925090560e35d1..."
+14:39:43 Detached VolumeAttachment="csi-99925090560e35d1..."
+```
+Decisive observation: the attach of the new VolumeAttachment succeeded before the old VolumeAttachment was processed for detachment. The CSI plugin's detach of the actual 4 GiB volume, CloudTrail's API call, and ext4 shutdown align by timestamp.
+Most likely explanation (not proven internal mechanism): replacing a PV under the same `mongodb-pv` name while a previous VolumeAttachment remained in deletion/cleanup led to a stale detach affecting the newly attached disk. The older attachment's precise PV UID / volume-handle resolution path was not preserved in the evidence.
+8. Root-cause statement: confirmed versus suspected
+Confirmed facts
+The original PV initially contained an invalid placeholder EBS volume handle.
+A previous PV/PVC lifecycle left cleanup and attachment records in play.
+A newer VolumeAttachment successfully invoked CSI attach of the valid 4 GiB EBS volume.
+An older VolumeAttachment subsequently invoked CSI detach.
+CloudTrail confirms the EBS driver sent `DetachVolume` targeting the correct live EBS ID.
+At the same UTC second, ext4 shut down and reported journal I/O errors.
+The Pod nevertheless remained `Running`, while AWS saw the volume as `available`.
+Likely causal factor: overlapping old and new attachment lifecycles associated with reuse of the PV name after cleanup.
+Unknowns: why the old attachment remained eligible, how it resolved the new volume, whether finalizer bypass and/or resource-name reuse were necessary causes, and whether restarts or controller reconciliation races contributed.
+The honest interview phrasing is: 'I traced the unexpected detach to a stale VolumeAttachment's ControllerUnpublishVolume call, correlated with an AWS DetachVolume event and Linux filesystem shutdown. I treated the precise controller race mechanism as a hypothesis.'
+9. Safe proposed recovery plan (not completed in recorded session)
+If data matters: stop application writes, snapshot/preserve the original volume, and pursue offline filesystem consistency and recovery. Do not format it or run repair tools on a mounted filesystem. Do not force-remove CSI finalizers without assessing the snapshot and attachment state.
+For disposable lab data only (recommended exercise path):
+Capture final PV, PVC and VolumeAttachment details and logs before cleanup.
+Stop the failed MongoDB workload safely. If owned by a Deployment/StatefulSet, scale the controller rather than deleting an individual Pod and letting it recreate.
+Confirm no old consumer still uses the PVC and the CSI attachment cleanup has completed. Investigate any remaining VolumeAttachment before removing storage objects.
+Keep old EBS disk for examination until confident it has no needed data.
+Use a fresh 4 GiB EBS volume in `us-east-1c` and distinct PV name (`mongodb-pv-v2`) to avoid ambiguity with the old attachment record.
+Define matching static PV (`volumeHandle: <actual-id>`, `nodeAffinity: us-east-1c`), PVC (`volumeName: mongodb-pv-v2`, `storageClassName: ""`) and Pod (`claimName: mongodb-v2`).
+Verify `Bound` PV/PVC, MongoDB Pod `Running`, a single expected live VolumeAttachment and AWS EC2 `in-use` state tied to the correct worker instance.
+Confirm the worker node now sees a 4 GiB NVMe disk with matching EBS serial, `/data` is mounted, and read/write access succeeds with no new I/O/kernel errors.
+Recreate the Pod once as a persistence test (only after healthy storage verified), and verify known test data survives, using application-level checks.
+Clean up unwanted volumes and resources deliberately to avoid AWS lab charges.
+Reference static PV, PVC and Pod templates
+Replace the placeholder in the file with the newly created actual volume ID before applying:
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: mongodb-pv-v2
+spec:
+  capacity:
+    storage: 4Gi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  csi:
+    driver: ebs.csi.aws.com
+    volumeHandle: REPLACE_WITH_ACTUAL_NEW_EBS_ID
+    fsType: ext4
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: topology.kubernetes.io/zone
+              operator: In
+              values: [us-east-1c]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mongodb-v2
+  namespace: roboshop
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  volumeName: mongodb-pv-v2
+  resources:
+    requests:
+      storage: 4Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mongodb-v2
+  namespace: roboshop
+spec:
+  nodeSelector:
+    topology.kubernetes.io/zone: us-east-1c
+  containers:
+    - name: mongodb
+      image: krishna226/mongodb:1.0.0
+      volumeMounts:
+        - name: mongodb-data
+          mountPath: /data
+  volumes:
+    - name: mongodb-data
+      persistentVolumeClaim:
+        claimName: mongodb-v2
+```
+Caution: check that the image's database storage is actually under `/data` (this image showed `/data/db`). For real deployments use a StatefulSet or another controller, and ensure probes test application and storage health appropriately.
+Post-recovery verification commands (EC2 workstation)
+```bash
+kubectl get pv
+kubectl get pvc -n roboshop
+kubectl get pod mongodb-v2 -n roboshop -o wide
+kubectl describe pod mongodb-v2 -n roboshop
+kubectl get volumeattachments -o wide
+kubectl get pv mongodb-pv-v2 -o jsonpath='{.spec.csi.volumeHandle}{"\n"}'
+aws ec2 describe-volumes --volume-ids <NEW_VOL_ID> --region us-east-1 \
+  --query 'Volumes[*].[VolumeId,AvailabilityZone,Size,State,Attachments[*].InstanceId]' \
+  --output json
+kubectl exec -n roboshop mongodb-v2 -- df -h /data
+kubectl exec -n roboshop mongodb-v2 -- ls -la /data
+kubectl exec -n roboshop mongodb-v2 -- sh -c 'grep " /data " /proc/mounts'
+```
+Do not run `mkfs`, `fsck`, forced detach, or write-test commands against the old failed volume.
+10. Troubleshooting checklist for future incidents
+Layer 1, object definitions
+`kubectl get pv,pvc -n roboshop` (remember PVs are cluster-scoped)
+`kubectl get pv <name> -o yaml`: CSI driver, exact `volumeHandle`, access modes, zone affinity, reclaim policy, claimRef, finalizers.
+`kubectl describe pvc ...`: requested PV name, StorageClass, status and events.
+Layer 2, workloads and scheduling
+`kubectl get pods -n roboshop -o wide`; `kubectl describe pod ...`.
+Compare Pod's node/zone to PV node affinity and EBS AZ.
+Don't equate container liveness with persistence health.
+Layer 3, CSI control plane
+`kubectl get volumeattachments -o wide` and inspect old/new object names.
+`kubectl get pods -n kube-system | grep ebs-csi`.
+Check `csi-attacher` and `ebs-plugin` logs, both controller replicas; correlate by UTC second and attachment name.
+Layer 4, cloud API
+`aws sts get-caller-identity`; `kubectl config current-context` to exclude account/cluster mismatch.
+`aws ec2 describe-volumes --volume-ids <ID> --region us-east-1` check `available` versus `in-use` and attachments.
+CloudTrail `AttachVolume` and `DetachVolume` history with `CloudTrailEvent` JSON to identify role, userAgent, volume, instance and `force` flag.
+Layer 5, host + filesystem
+`kubectl debug node/<node-name> -it --image=ubuntu` when direct host access not available.
+`chroot /host lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS,SERIAL` for device inventory.
+`chroot /host journalctl -k --since ... --until ... --no-pager` for NVMe/ext4 failures.
+`kubectl exec ... -- ls -la /data` and inspect `/proc/mounts`; I/O errors outrank a misleading 'Running' status.
+11. Interview story in STAR format (truthful version)
+Situation: In my RoboShop EKS lab, I manually provisioned a 4 GiB EBS volume for MongoDB. After correcting initial PV/PVC configuration problems, the Pod reported healthy and its volume appeared mounted, but the AWS console showed the EBS disk was `available`.
+Task: I needed to determine whether MongoDB really had persistent storage and find the reason for the mismatch without risking further data loss.
+Action: I followed the full storage path: checked the PV/PVC and Pod events, compared EBS volume state and worker-node block devices, used a Kubernetes node-debug Pod to read `lsblk` and the journal, and correlated the exact timestamps with CloudTrail and `ebs-plugin` / `csi-attacher` logs. The evidence showed the disk attached successfully, but an older VolumeAttachment later initiated `ControllerUnpublishVolume` and the EBS CSI driver detached the 4 GiB EBS volume. The kernel logged ext4 shutdown and journal I/O errors in the same second.
+Result: I isolated the storage failure to an unexpected detach from a stale attachment lifecycle, rather than an image pull, scheduling issue, or simple MongoDB crash. I documented a safe recovery approach involving complete CSI cleanup and new distinct PV/PVC names. I had not yet verified a final restored, healthy persistent volume at the end of the session.
+45-second spoken interview version
+> "While practicing RoboShop on EKS, I had a tricky MongoDB storage incident. The Pod showed Running and Kubernetes said the EBS volume was attached, but AWS showed the 4 GiB volume as available. I didn't stop at Pod status. I traced it from the PV and VolumeAttachment objects through the CSI controller, CloudTrail, and the worker-node journal. I proved that the EBS CSI driver first attached the disk, then processed a detach from an older VolumeAttachment, exactly when ext4 shut down and started returning I/O errors. The key lesson was that Pod readiness is not proof of storage health, and stale CSI resources need careful cleanup before reusing PV names. I documented a safe rebuild procedure, although final recovery still needed verification."
+Likely follow-up interview questions
+Why did `Running` mislead you? It describes container state, not successful on-disk I/O.
+What is a VolumeAttachment? A Kubernetes API object representing desired storage attachment to a node, processed by a CSI external-attacher.
+What is ControllerPublish/Unpublish? CSI operations to attach/detach a volume at controller/cloud level.
+Why are AZs relevant? An EBS volume needs a worker node in its Availability Zone.
+What did CloudTrail add? Independent evidence of the AWS API event, its timestamp, volume and caller identity.
+What does `Retain` mean? Deleting the PVC doesn't automatically delete the underlying retained storage; cleanup is deliberate.
+Would you remove a finalizer in production? Not before confirming attachment cleanup and preservation of important data.
+What remained unproven? The precise controller code path that caused the stale attachment to reference the replacement volume, and the success of the final recovery.
+What verification would close the ticket? EBS `in-use`, correct instance/AZ, CSI attachment consistent, healthy filesystem, successful application I/O, and persistence after Pod recreation.
+What would you do differently? Capture resource UIDs and VolumeAttachments before deletion, avoid force-clearing finalizers, and validate storage at both Kubernetes and AWS layers.
+12. Mini practice exercises
+Read a sample `kubectl get pvc` line and distinguish the PVC name, PV name, and underlying EBS volume ID.
+Describe how an old PV can be `Terminating` while a new PV with another name is `Available`.
+Explain the difference between `kubectl exec` into a Pod and `kubectl debug node/...` for a node.
+Take the UTC timestamps above and reconstruct the order of attach, mount, detach, and journal error.
+Explain why AWS `available` plus `lsblk` missing the 4 GiB disk matters more than a stale `VolumeAttachment.attached=true` flag.
+Draft a verification checklist that would prove a new 4 GiB MongoDB volume is healthy and persistent.
+13. References
+Kubernetes CSI external-attacher implementation: https://github.com/kubernetes-csi/external-attacher/blob/master/doc/development.md
+CSI external-attacher overview: https://github.com/kubernetes-csi/external-attacher
+AWS CloudTrail lookup-events documentation: https://docs.aws.amazon.com/awscloudtrail/latest/userguide/view-cloudtrail-events-cli.html
+AWS NVMe / EBS device identifiers: https://docs.aws.amazon.com/ebs/latest/userguide/identify-nvme-ebs-device.html
+AWS guidance for impaired EBS volumes: https://docs.aws.amazon.com/ebs/latest/userguide/work_volumes_impaired.html
+Case-study writing note: Restructured the raw session into a chronological, evidence-driven post-incident report. Separated confirmed logs from hypotheses so the interview narrative stays technically accurate and does not claim a final recovery that was never shown.
